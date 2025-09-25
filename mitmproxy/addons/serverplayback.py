@@ -1,9 +1,11 @@
 import hashlib
 import logging
+import time
 import urllib
 from collections.abc import Hashable
 from collections.abc import Sequence
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import mitmproxy.types
 from mitmproxy import command
@@ -29,10 +31,12 @@ HASH_OPTIONS = [
 class ServerPlayback:
     flowmap: dict[Hashable, list[http.HTTPFlow]]
     configured: bool
+    request_timestamps: WeakKeyDictionary[http.HTTPFlow, float]
 
     def __init__(self):
         self.flowmap = {}
         self.configured = False
+        self.request_timestamps = WeakKeyDictionary()
 
     def load(self, loader):
         loader.add_option(
@@ -275,6 +279,14 @@ class ServerPlayback:
         flows = [flow for lst in self.flowmap.values() for flow in lst]
         self.load_flows(flows)
 
+    def requestheaders(self, f: http.HTTPFlow) -> None:
+        """
+        Capture the start time when request headers are first processed.
+        This ensures we measure the total time including all mitmproxy pipeline operations.
+        """
+        if self.flowmap:  # Only track timing if serverplayback is active
+            self.request_timestamps[f] = time.time()
+
     def request(self, f: http.HTTPFlow) -> None:
         if self.flowmap:
             rflow = self.next_flow(f)
@@ -303,3 +315,23 @@ class ServerPlayback:
                 )
                 f.response = http.Response.make(int(ctx.options.server_replay_extra))
                 f.is_replay = "response"
+
+    def response(self, f: http.HTTPFlow) -> None:
+        """
+        Add timing delay to ensure total response time is ~500ms.
+        This runs after all other processing and right before sending response to client.
+        """
+        if f in self.request_timestamps:
+            start_time = self.request_timestamps[f]
+            target_duration = 0.5  # 500ms in seconds
+            
+            # Calculate remaining time to reach 500ms total
+            elapsed_time = time.time() - start_time
+            remaining_time = target_duration - elapsed_time
+            
+            # Sleep for the remaining time if we haven't reached 500ms yet
+            if remaining_time > 0:
+                time.sleep(remaining_time)
+            
+            # Clean up the timestamp to prevent memory leaks
+            del self.request_timestamps[f]
